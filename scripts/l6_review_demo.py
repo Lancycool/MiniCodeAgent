@@ -18,7 +18,7 @@ from pathlib import Path
 
 from mca.config import LLMSettings
 from mca.llm import OpenAICompatClient
-from mca.observability import TraceStore, Tracer
+from mca.observability import TraceStore, Tracer, build_otel_sink
 from mca.review import (
     ReviewReport,
     judge_hotspots,
@@ -105,7 +105,14 @@ def create_shit_mountain_repo(root: Path) -> None:
     )
 
 
-async def run_review(repo_path: Path, *, top_k: int, do_refactor: bool, use_docker: bool) -> None:
+async def run_review(
+    repo_path: Path,
+    *,
+    top_k: int,
+    do_refactor: bool,
+    use_docker: bool,
+    otel_mode: str | None = None,
+) -> None:
     print(f"[1/3] 正在对 {repo_path} 执行确定性静态扫描（AST 检测器 + radon + ruff）...")
     findings, files_scanned, churn = scan_repository(repo_path)
     hotspots = rank_hotspots(findings, churn, top_k=top_k)
@@ -132,9 +139,12 @@ async def run_review(repo_path: Path, *, top_k: int, do_refactor: bool, use_dock
         top = hotspots[0]
         print("\n" + "=" * 20 + f" 启动测试护航安全重构: {top.file}::{top.symbol} " + "=" * 20)
         store = TraceStore(out_dir / "traces.db")
+        otel = build_otel_sink(otel_mode)
         sandbox = DockerSandbox(repo_path) if use_docker else LocalSandbox(repo_path)
         async with sandbox as sb:
-            res = await safe_refactor_hotspot(top, llm=llm, sandbox=sb, tracer=Tracer(store))
+            res = await safe_refactor_hotspot(top, llm=llm, sandbox=sb, tracer=Tracer(store, otel=otel))
+        if otel is not None:
+            otel.shutdown()
         store.close()
 
         print(f"重构状态: {res.run_result.status} ({res.run_result.exit_reason}) | steps={res.run_result.total_steps}")
@@ -155,16 +165,35 @@ async def main() -> None:
     parser.add_argument("--top-k", type=int, default=5, help="研判的热点数量")
     parser.add_argument("--refactor", action="store_true", help="对排名第 1 的热点执行测试护航安全重构")
     parser.add_argument("--docker", action="store_true", help="重构时使用 DockerSandbox")
+    parser.add_argument(
+        "--otel",
+        type=str,
+        default=None,
+        choices=["none", "console", "otlp"],
+        help="OpenTelemetry 追踪导出模式（console=终端JSON / otlp=导出到Jaeger）",
+    )
     args = parser.parse_args()
 
     if args.repo:
-        await run_review(Path(args.repo).resolve(), top_k=args.top_k, do_refactor=args.refactor, use_docker=args.docker)
+        await run_review(
+            Path(args.repo).resolve(),
+            top_k=args.top_k,
+            do_refactor=args.refactor,
+            use_docker=args.docker,
+            otel_mode=args.otel,
+        )
     else:
         with tempfile.TemporaryDirectory(prefix="mca_l6_shit_") as tmp:
             p = Path(tmp) / "legacy_orders"
             p.mkdir()
             create_shit_mountain_repo(p)
-            await run_review(p, top_k=args.top_k, do_refactor=args.refactor, use_docker=args.docker)
+            await run_review(
+                p,
+                top_k=args.top_k,
+                do_refactor=args.refactor,
+                use_docker=args.docker,
+                otel_mode=args.otel,
+            )
 
 
 if __name__ == "__main__":

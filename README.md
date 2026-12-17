@@ -7,10 +7,10 @@
 
 相比“调包套壳 + 简单 RAG”，本项目聚焦于真实 Coding Agent 工程落地的核心难题：
 - **可控的多轮状态机**：显式 FSM（`INIT → RUNNING → RECOVERING / VERIFYING → DONE / FAILED`），`submit` 不等于结束，必须经确定性测试裁决；
-- **模型与确定性代码的边界**：AST 语法预检、唯一性 Search-Replace、禁改测试防 Reward Hacking、4 条确定性 LoopGuard 死循环熔断与 `git` 自动回滚；
-- **结构化代码检索与上下文压缩**：`tree-sitter` 容错 AST 索引 + 按引用热度排序的 Repo Map + 观察折叠（区分高信号工具防上下文失忆）+ 工作记忆摘要；
-- **纵深安全沙箱**：加固 `DockerSandbox`（断网 / cgroups / 非 root / 去特权 / 只读根文件系统）+ 敏感文件隔离与输出密钥脱敏；
-- **全链路可观测性与评测 Harness**：SQLite 四表 Trace（支持时间线回放与 SQL 统计）+ 自建带隐藏测试的 `MiniBench` 并发消融实验框架。
+- **模型与确定性代码的边界**：AST 语法预检、单/多处原子 Search-Replace 与 `create_file`、确定性防测试篡改（`git diff` 校验）、4 条确定性 LoopGuard 死循环熔断与 **绿灯检查点分级回滚**；
+- **结构化代码检索与上下文压缩**：`tree-sitter` 容错 AST 索引（含 `import` / 继承关系图与阻尼 PageRank）+ 符号粒度裁剪 Repo Map + 观察折叠 + 工作记忆摘要（支持 **Model Routing** 轻量模型降本）；
+- **纵深安全沙箱**：加固 `DockerSandbox`（断网 / cgroups / 非 root / 去特权 / 只读根文件系统 / 失败自动清理）+ 敏感文件隔离与输出密钥脱敏；
+- **全链路可观测性与评测 Harness**：SQLite 四表 Trace + OpenTelemetry（GenAI 语义约定，支持并发多 Run 隔离）+ Token 缓存折扣成本核算（`cost_usd`）+ 自建 `MiniBench` & 真实 `SWE-bench Lite` 并发评测框架。
 
 ---
 
@@ -18,25 +18,25 @@
 
 ```mermaid
 flowchart TD
-    CLI["统一 CLI: mca fix / review / trace / bench"] --> Loop
-    CLI --> Review["Review 引擎: AST检测器 + radon + ruff → 热点排序 → Structured Output 研判"]
+    CLI["统一 CLI: mca fix / review / trace / bench / swebench"] --> Loop
+    CLI --> Review["Review 引擎: AST检测器 + radon + ruff(符号归因) → 热点排序 → Structured Output 研判"]
 
     subgraph Runtime["Agent Runtime (自研 FSM)"]
-        Loop["AgentLoop<br/>INIT / RUNNING / RECOVERING / VERIFYING"] --> Ctx["ContextManager<br/>固定前缀 + 观察折叠 + 摘要"]
-        Loop --> Guard["LoopGuard & Budget<br/>死循环熔断 + git 回滚"]
-        Loop --> LLM["LLMClient<br/>OpenAI 兼容 + 错误分类指数退避 + JSON Mode"]
+        Loop["AgentLoop<br/>INIT / RUNNING / RECOVERING / VERIFYING"] --> Ctx["ContextManager<br/>固定前缀 + 观察折叠 + 摘要(Model Routing)"]
+        Loop --> Guard["LoopGuard & Budget<br/>死循环熔断 + 绿灯分级回滚 + 防篡改校验"]
+        Loop --> LLM["LLMClient<br/>OpenAI 兼容 + 错误分类退避 + 成本核算"]
     end
 
     Loop --> Reg["ToolRegistry (Skill 插件层)<br/>Pydantic 校验 / 异常隔离 / 密钥脱敏 / 截断"]
     Reg --> Nav["导航 & AST: list_dir / read_file / search_code / view_outline / search_symbol / find_references"]
-    Reg --> Edit["编辑: edit_file (Search-Replace + AST 语法预检 + checkpoint)"]
+    Reg --> Edit["编辑: edit_file (单/多处原子替换) / create_file + AST 预检"]
     Reg --> Exec["执行: run_command (黑名单) / run_tests / submit"]
 
-    Nav --> Index["CodeIndex (tree-sitter + Repo Map)"]
+    Nav --> Index["CodeIndex (tree-sitter + PageRank 符号级 Repo Map)"]
     Edit --> Sandbox["Sandbox 接口<br/>DockerSandbox (加固常驻容器) / LocalSandbox"]
     Exec --> Sandbox
-    Loop --> Tracer["Tracer (SQLite 四表全链路落库 + 回放)"]
-    Bench["MiniBench Harness (asyncio 并发 + 隐藏测试裁决)"] --> Loop
+    Loop --> Tracer["Tracer (SQLite 四表 + OpenTelemetry 双写)"]
+    Bench["MiniBench & SWE-bench Lite Harness (asyncio 并发 + 隐藏测试裁决)"] --> Loop
 ```
 
 ---
@@ -66,7 +66,7 @@ flowchart TD
 ### 3. 安全沙箱实测耗时 & 测试覆盖
 
 - **加固 `DockerSandbox`**：容器冷启动 **353ms**，常驻容器内 `pytest` 执行 **229ms**（`LocalSandbox` 启动 **163ms**）。
-- **工程质量**：全项目 **89 个单元测试全部通过**（覆盖重试分类、工具校验、敏感信息脱敏、沙箱超时强杀、FSM 状态流转、Tree-sitter 容错解析、上下文压缩、AST 坏味道检测与 Harness 评测）。
+- **工程质量**：全项目 **105 个单元测试全部通过**，`ruff check src tests` 零告警，并接入 GitHub Actions CI（Python 3.11 / 3.12 矩阵）。
 
 ---
 
@@ -81,8 +81,9 @@ pip install -e ".[dev]"
 # 2. 配置 API Key（支持 DeepSeek / 百炼 / Qwen / OpenAI 等兼容接口）
 copy .env.example .env
 
-# 3. 运行全量单元测试（89 passed，无需联网）
+# 3. 运行全量单元测试（105 passed，无需联网）与代码规范检查
 pytest -v
+ruff check src tests
 
 # 4. （可选）构建加固 Docker 沙箱镜像
 docker build -t mca-python:3.11 -f sandbox_images/python.Dockerfile .
@@ -91,11 +92,11 @@ docker build -t mca-python:3.11 -f sandbox_images/python.Dockerfile .
 ### CLI 使用示例
 
 ```powershell
-# 自动修复指定仓库的 Bug（加 --docker 启用加固容器沙箱）
-mca fix ./path/to/repo --issue "描述要修复的问题" --docker
+# 自动修复指定仓库的 Bug（支持 --docker 沙箱、--apply 自动合入、--patch-out 导出补丁、--otel 追踪）
+mca --otel console fix ./path/to/repo --issue "描述要修复的问题" --docker --apply
 
-# 对遗留 Python 项目做“屎山代码”诊断，生成 runs/review_report.md（加 --refactor 执行安全重构）
-mca review ./path/to/legacy_repo --top-k 5 --refactor
+# 对遗留 Python 项目做“屎山代码”诊断，生成 runs/review_report.md（加 --refactor 执行测试+复杂度双裁决安全重构）
+mca review ./path/to/legacy_repo --top-k 5 --refactor --patch-out runs/refactor.patch
 
 # 查看全链路 Trace、回放单次运行或运行 SQL 指标统计
 mca trace list
@@ -104,6 +105,9 @@ mca trace stats
 
 # 运行 MiniBench 并发消融实验
 mca bench --configs full,no_ast --concurrency 2
+
+# 运行 SWE-bench Lite 真实开源仓库子集评测（Docker 官方 test_patch 裁决）
+mca swebench --preset top10 --configs full --concurrency 2
 ```
 
 ---

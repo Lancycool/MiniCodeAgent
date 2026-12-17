@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 from mca.agent import AgentLoop, Budget, ContextConfig, ContextManager, LoopGuard
 from mca.config import LLMSettings
@@ -26,7 +29,7 @@ from mca.harness import (
     save_swebench_outputs,
 )
 from mca.llm import OpenAICompatClient
-from mca.observability import TraceStore, Tracer, build_otel_sink, format_run_replay, format_tool_stats
+from mca.observability import Tracer, TraceStore, build_otel_sink, format_run_replay, format_tool_stats
 from mca.review import ReviewReport, judge_hotspots, rank_hotspots, safe_refactor_hotspot, save_report, scan_repository
 from mca.sandbox import DockerSandbox, LocalSandbox
 from mca.tools import ToolRegistry, fix_tools
@@ -54,6 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--max-steps", type=int, default=15)
     p_fix.add_argument("--no-ast", action="store_true", help="禁用 AST 工具与 Repo Map")
     p_fix.add_argument("--no-mask", action="store_true", help="禁用上下文观察折叠")
+    p_fix.add_argument("--apply", action="store_true", help="验证通过后将最终补丁自动应用到原仓库")
+    p_fix.add_argument("--patch-out", type=str, default="", help="将最终 git diff 导出到指定 .patch 文件")
 
     # ---- review ----
     p_rev = sub.add_parser("review", help="对“屎山代码”做静态扫描、LLM 研判与可选安全重构")
@@ -62,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--refactor", action="store_true", help="对排名第一的热点执行测试护航安全重构")
     p_rev.add_argument("--docker", action="store_true", help="重构时使用 DockerSandbox")
     p_rev.add_argument("--out", type=str, default="runs", help="报告输出目录")
+    p_rev.add_argument("--apply", action="store_true", help="重构验证通过后将补丁应用到原仓库")
+    p_rev.add_argument("--patch-out", type=str, default="", help="将重构 git diff 导出到指定 .patch 文件")
 
     # ---- trace ----
     p_tr = sub.add_parser("trace", help="查看 SQLite 全链路 Trace 与 SQL 指标统计")
@@ -98,28 +105,99 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _progress_printer(ev: dict[str, Any]) -> None:
+    """实时打印 Agent 运行进度，避免终端长时间黑屏。"""
+    kind = ev.get("event")
+    if kind == "run_start":
+        print(f"[mca] 启动 run={ev['run_id']} task={ev['task_id']} mode={ev['mode']}", file=sys.stderr, flush=True)
+    elif kind == "step_start":
+        comp = f" (comp={ev['compression']})" if ev.get("compression") not in (None, "none") else ""
+        print(f"[mca] Step {ev['step_no']} [{ev['phase']}]{comp}...", file=sys.stderr, flush=True)
+    elif kind == "tool_call":
+        print(
+            f"  └─ {ev['tool']} -> {ev['status']} ({ev['latency_ms']:.0f}ms)",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif kind == "recover":
+        print(
+            f"[mca] LoopGuard 触发 ({ev['reason']})，已回滚至 {ev['rollback_sha']} 并重新规划",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif kind == "verify":
+        mark = "PASS" if ev.get("passed") else f"FAIL (#{ev.get('failures')})"
+        print(f"[mca] 确定性验证: {mark}", file=sys.stderr, flush=True)
+    elif kind == "run_end":
+        cost = f" cost=${ev['cost_usd']:.4f}" if ev.get("cost_usd", 0.0) > 0 else ""
+        print(
+            f"[mca] 结束 status={ev['status']} ({ev['exit_reason']}) "
+            f"steps={ev['steps']} tok={ev['total_tokens']}{cost} wall={ev['wall_time_ms']:.0f}ms",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _export_and_apply_patch(repo: Path, patch: str, *, patch_out: str, apply_patch: bool, ok: bool) -> None:
+    if patch_out:
+        out_path = Path(patch_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(patch, encoding="utf-8", newline="\n")
+        print(f"\n补丁已导出至: {out_path.resolve()}")
+
+    if apply_patch:
+        if not ok:
+            print("\n[跳过 --apply] 任务未通过确定性验证，拒绝将未验证补丁应用到原仓库。")
+            return
+        if not patch.strip():
+            print("\n[跳过 --apply] 补丁为空，无需应用。")
+            return
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "-"],
+            input=patch,
+            cwd=str(repo),
+            text=True,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        if proc.returncode == 0:
+            print(f"\n[已应用] 补丁已成功应用到原仓库: {repo}")
+        else:
+            print(f"\n[应用失败] git apply 返回 {proc.returncode}: {proc.stderr.strip()}")
+
+
 async def _cmd_fix(args: argparse.Namespace) -> None:
     repo = Path(args.repo).resolve()
     store = TraceStore(args.db)
     otel = build_otel_sink(args.otel)
     sandbox = DockerSandbox(repo) if args.docker else LocalSandbox(repo)
-    async with sandbox as sb:
-        loop = AgentLoop(
-            llm=OpenAICompatClient(LLMSettings()),
-            registry=ToolRegistry(fix_tools(include_ast=not args.no_ast)),
-            sandbox=sb,
-            budget=Budget(max_steps=args.max_steps),
-            loop_guard=LoopGuard(enabled=True),
-            context_manager=ContextManager(ContextConfig(mask_enabled=not args.no_mask)),
-            inject_repo_map=not args.no_ast,
-            tracer=Tracer(store, otel=otel),
+    try:
+        async with OpenAICompatClient(LLMSettings()) as llm, sandbox as sb:
+            loop = AgentLoop(
+                llm=llm,
+                registry=ToolRegistry(fix_tools(include_ast=not args.no_ast)),
+                sandbox=sb,
+                budget=Budget(max_steps=args.max_steps),
+                loop_guard=LoopGuard(enabled=True),
+                context_manager=ContextManager(ContextConfig(mask_enabled=not args.no_mask)),
+                inject_repo_map=not args.no_ast,
+                tracer=Tracer(store, otel=otel),
+                on_event=_progress_printer,
+            )
+            res = await loop.run(args.issue, task_id=repo.name, mode="fix")
+        print(format_run_replay(store, res.run_id))
+        print("\n=== Final git diff ===\n" + (res.final_patch or "(无改动)"))
+        _export_and_apply_patch(
+            repo,
+            res.final_patch,
+            patch_out=args.patch_out,
+            apply_patch=args.apply,
+            ok=res.ok,
         )
-        res = await loop.run(args.issue, task_id=repo.name, mode="fix")
-    print(format_run_replay(store, res.run_id))
-    print("\n=== Final git diff ===\n" + (res.final_patch or "(无改动)"))
-    if otel is not None:
-        otel.shutdown()
-    store.close()
+    finally:
+        if otel is not None:
+            otel.shutdown()
+        store.close()
 
 
 async def _cmd_review(args: argparse.Namespace) -> None:
@@ -128,28 +206,40 @@ async def _cmd_review(args: argparse.Namespace) -> None:
     hotspots = rank_hotspots(findings, churn, top_k=args.top_k)
     print(f"扫描 {files_scanned} 个文件，发现 {len(findings)} 条静态问题，提取 Top {len(hotspots)} 热点。")
 
-    llm = OpenAICompatClient(LLMSettings())
-    if hotspots:
-        await judge_hotspots(hotspots, repo, llm, max_concurrency=3)
+    async with OpenAICompatClient(LLMSettings()) as llm:
+        if hotspots:
+            await judge_hotspots(hotspots, repo, llm, max_concurrency=3)
 
-    report = ReviewReport(repo.name, files_scanned, len(findings), hotspots)
-    md_path, json_path = save_report(report, Path(args.out))
-    print(f"诊断报告已保存：\n  - {md_path.resolve()}\n  - {json_path.resolve()}")
+        report = ReviewReport(repo.name, files_scanned, len(findings), hotspots)
+        md_path, json_path = save_report(report, Path(args.out))
+        print(f"诊断报告已保存：\n  - {md_path.resolve()}\n  - {json_path.resolve()}")
 
-    if args.refactor and hotspots:
-        top = hotspots[0]
-        store = TraceStore(args.db)
-        sandbox = DockerSandbox(repo) if args.docker else LocalSandbox(repo)
-        async with sandbox as sb:
-            res = await safe_refactor_hotspot(top, llm=llm, sandbox=sb, tracer=Tracer(store))
-        store.close()
-        print(f"\n重构状态: {res.run_result.status} ({res.run_result.exit_reason}) | steps={res.run_result.total_steps}")
-        if res.before and res.after:
-            print(
-                f"指标对比 `{top.symbol}`: CC {res.before.cc}→{res.after.cc} | "
-                f"行数 {res.before.lines}→{res.after.lines} | 嵌套 {res.before.nesting}→{res.after.nesting}"
+        if args.refactor and hotspots:
+            top = hotspots[0]
+            store = TraceStore(args.db)
+            otel = build_otel_sink(args.otel)
+            sandbox = DockerSandbox(repo) if args.docker else LocalSandbox(repo)
+            try:
+                async with sandbox as sb:
+                    res = await safe_refactor_hotspot(top, llm=llm, sandbox=sb, tracer=Tracer(store, otel=otel))
+            finally:
+                if otel is not None:
+                    otel.shutdown()
+                store.close()
+            print(f"\n重构状态: {res.run_result.status} ({res.run_result.exit_reason}) | steps={res.run_result.total_steps}")
+            if res.before and res.after:
+                print(
+                    f"指标对比 `{top.symbol}`: CC {res.before.cc}→{res.after.cc} | "
+                    f"行数 {res.before.lines}→{res.after.lines} | 嵌套 {res.before.nesting}→{res.after.nesting}"
+                )
+            print("\n=== 重构 git diff ===\n" + (res.run_result.final_patch or "(无改动)"))
+            _export_and_apply_patch(
+                repo,
+                res.run_result.final_patch,
+                patch_out=args.patch_out,
+                apply_patch=args.apply,
+                ok=res.run_result.ok,
             )
-        print("\n=== 重构 git diff ===\n" + (res.run_result.final_patch or "(无改动)"))
 
 
 def _cmd_trace(args: argparse.Namespace) -> None:

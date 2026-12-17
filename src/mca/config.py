@@ -22,9 +22,15 @@ class LLMSettings(BaseSettings):
 
     # SecretStr：打印 / 记日志时显示为 '**********'，防止密钥意外泄露到 Trace 里
     api_key: SecretStr
-    #  base_url: str = "https://api.deepseek.com"
-    base_url: str = "https://ws-63tuqwgnvti8179g.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-    model: str = "deepseek-v4.1-flash"
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-chat"
+    # 可选轻量模型（Model Routing）：用于上下文摘要、静态热点研判等轻量任务；留空则复用主 model
+    fast_model: str | None = None
+
+    # 可选单价配置（美元 / 百万 Token），用于实时核算成本 cost_usd；默认 0 表示仅统计 Token
+    input_price_per_1m: float = Field(0.0, ge=0.0)
+    cached_input_price_per_1m: float = Field(0.0, ge=0.0)
+    output_price_per_1m: float = Field(0.0, ge=0.0)
 
     temperature: float = Field(0.0, ge=0.0, le=2.0)
     # 思考型模型（含 reasoning_content）的推理过程计入 max_tokens，4096 在复杂编辑中易触发 finish=length 截断

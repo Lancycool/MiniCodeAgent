@@ -115,9 +115,12 @@ def detect_smells_in_source(
                 )
             )
 
-        # 4~7. 函数内部遍历：LongIfElifChain / BroadException / GlobalMutation
-        for sub in ast.walk(node):
+        # 4~7. 函数内部遍历（不跨进嵌套函数/类定义，避免内部坏味道重复归因；且只统计每条 if-elif 链的根节点）
+        for sub, parent in _iter_own_nodes(node):
             if isinstance(sub, ast.If):
+                # 若当前 If 是父级 If 的 elif（即位于 parent.orelse 中），跳过，避免同一条链重复计数
+                if isinstance(parent, ast.If) and sub in parent.orelse:
+                    continue
                 branches = _count_elif_branches(sub)
                 if branches >= th.max_elif_branches:
                     findings.append(
@@ -221,6 +224,20 @@ def max_nesting_depth(node: ast.AST) -> int:
         return best
 
     return _walk(node, 0)
+
+
+def _iter_own_nodes(func_node: ast.AST) -> list[tuple[ast.AST, ast.AST]]:
+    """遍历函数自身语句体内的 AST 节点及父节点，不跨入嵌套的函数/类定义。"""
+    result: list[tuple[ast.AST, ast.AST]] = []
+    stack: list[tuple[ast.AST, ast.AST]] = [(child, func_node) for child in ast.iter_child_nodes(func_node)]
+    while stack:
+        cur, parent = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        result.append((cur, parent))
+        for child in ast.iter_child_nodes(cur):
+            stack.append((child, cur))
+    return result
 
 
 def _count_elif_branches(node: ast.If) -> int:

@@ -150,6 +150,12 @@ class LocalSandbox:
         res = await self._git("diff", "--cached", self.baseline_sha)
         return res.stdout
 
+    async def changed_files(self) -> list[str]:
+        """返回相对于基线所有被修改/新增/删除的相对路径列表（POSIX 风格）。"""
+        await self._git("add", "-A")
+        res = await self._git("diff", "--cached", "--name-only", self.baseline_sha)
+        return [line.strip().replace("\\", "/") for line in res.stdout.splitlines() if line.strip()]
+
     async def stop(self) -> None:
         if self._tmpdir is not None:
             try:

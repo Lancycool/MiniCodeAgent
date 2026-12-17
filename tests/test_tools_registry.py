@@ -12,7 +12,6 @@ from mca.tools import Tool, ToolContext, ToolError, ToolParams, ToolRegistry
 from mca.tools.schema import simplify_schema
 from mca.tools.truncate import truncate_middle
 
-
 # ---------------- 测试用的假工具 ----------------
 
 class EchoParams(ToolParams):

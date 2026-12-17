@@ -10,7 +10,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from mca.agent import AgentLoop
 from mca.llm.types import LLMResponse, Message, ToolCall, Usage
-from mca.observability import OTelSink, TraceStore, Tracer
+from mca.observability import OTelSink, Tracer, TraceStore
 from mca.sandbox import LocalSandbox
 from mca.tools import ToolRegistry, fix_tools
 

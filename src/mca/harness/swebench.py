@@ -11,21 +11,24 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import shlex
 import subprocess
+import tarfile
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 from mca.agent import AgentLoop, Budget, ContextConfig, ContextManager, LoopGuard, VerifyResult
 from mca.harness.runner import AblationConfig
 from mca.llm.client import LLMClient
-from mca.observability import TraceStore, Tracer
+from mca.observability import Tracer, TraceStore
 from mca.sandbox import DockerSandbox, Sandbox, SandboxConfig
 from mca.tools import ToolRegistry, fix_tools
 
@@ -167,6 +170,19 @@ def _parse_test_list(raw: str | list[str]) -> list[str]:
         return []
 
 
+_REPO_LOCKS_GUARD = threading.Lock()
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_repo_lock(repo: str) -> threading.Lock:
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(repo)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[repo] = lock
+        return lock
+
+
 def prepare_repo_checkout(
     repo: str,
     base_commit: str,
@@ -177,16 +193,18 @@ def prepare_repo_checkout(
     """本地缓存克隆仓库，并导出 base_commit 的干净工作树到 dest_dir。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
     mirror = cache_dir / repo.replace("/", "__")
-    if not mirror.exists():
-        url = f"https://github.com/{repo}.git"
-        proc = subprocess.run(
-            ["git", "clone", "--quiet", url, str(mirror)],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git clone {url} failed: {proc.stderr}")
+    # 同一仓库并发首次克隆时加锁，避免 git clone 目录冲突
+    with _get_repo_lock(repo):
+        if not mirror.exists():
+            url = f"https://github.com/{repo}.git"
+            proc = subprocess.run(
+                ["git", "clone", "--quiet", url, str(mirror)],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"git clone {url} failed: {proc.stderr}")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     # 用 git archive 直接导出指定 commit 的干净代码，速度极快且不带庞大 .git 历史
@@ -198,11 +216,8 @@ def prepare_repo_checkout(
     if tar_proc.returncode != 0:
         raise RuntimeError(f"git archive {base_commit} failed: {tar_proc.stderr.decode('utf-8', 'replace')}")
 
-    import io
-    import tarfile
-
     with tarfile.open(fileobj=io.BytesIO(tar_proc.stdout), mode="r:") as tf:
-        tf.extractall(dest_dir)
+        tf.extractall(dest_dir, filter="data")
 
 
 async def evaluate_swebench_instance(

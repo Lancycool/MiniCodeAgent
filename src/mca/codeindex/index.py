@@ -102,56 +102,85 @@ class CodeIndex:
         if not self._file_symbols:
             return "(仓库中未发现 Python 文件)"
 
-        # 统计每个符号名定义在哪些文件，用于计算文件间的引用热度（简化 PageRank / 入度中心性）
+        # 统计每个符号名定义在哪些文件，用于构建跨文件引用图与迭代 PageRank 中心性
         sym_to_files: dict[str, set[str]] = defaultdict(set)
         for rel, syms in self._file_symbols.items():
             for s in syms:
                 sym_to_files[s.name].add(rel)
 
-        file_score: Counter[str] = Counter()
+        out_edges: dict[str, Counter[str]] = defaultdict(Counter)
+        base_score: dict[str, float] = {rel: 1.0 for rel in self._file_symbols}
         for rel, refs in self._file_refs.items():
             for r in refs:
                 for target_file in sym_to_files.get(r.name, ()):
-                    if target_file != rel:  # 跨文件引用加分
-                        file_score[target_file] += 2
+                    if target_file != rel:  # 跨文件引用建有向边
+                        out_edges[rel][target_file] += 2
                     else:
-                        file_score[target_file] += 1
+                        base_score[target_file] += 0.25
 
+        # 2 轮轻量阻尼 PageRank（damping=0.85），识别被核心模块间接依赖的基础设施文件
+        ranks: dict[str, float] = dict(base_score)
+        for _ in range(2):
+            next_ranks: dict[str, float] = {rel: 0.15 * base_score[rel] for rel in self._file_symbols}
+            for src_file, targets in out_edges.items():
+                total_w = sum(targets.values())
+                if total_w <= 0:
+                    continue
+                for dst_file, w in targets.items():
+                    next_ranks[dst_file] = next_ranks.get(dst_file, 0.0) + 0.85 * ranks.get(src_file, 1.0) * (w / total_w)
+            ranks = next_ranks
+
+        file_score: dict[str, float] = dict(ranks)
         terms = {t.lower() for t in focus_terms if len(t) >= 3}
         for rel, syms in self._file_symbols.items():
             # 测试文件默认略降权，优先展示核心业务模块
             if Path(rel).name.startswith("test_") or "/tests/" in f"/{rel}":
-                file_score[rel] -= 1
+                file_score[rel] -= 1.0
             haystack = (rel + " " + " ".join(s.name for s in syms)).lower()
             for t in terms:
                 if t in haystack:
-                    file_score[rel] += 10  # 命中 Issue 关键词显著提权
+                    file_score[rel] += 10.0  # 命中 Issue 关键词显著提权
 
         ranked_files = sorted(
             self._file_symbols.keys(),
             key=lambda f: (-file_score[f], f),
         )
 
+        # 符号粒度预算裁剪：高优先级大文件不会因整体超长被直接丢弃，而是按预算保留前若干符号
         blocks: list[str] = []
         used = 0
-        omitted = 0
+        omitted_files = 0
         for rel in ranked_files:
             syms = self._file_symbols[rel]
             if not syms:
                 continue
-            lines = [f"{rel}:"]
-            for s in syms:
+            header_line = f"{rel}:"
+            remaining = max_chars - used - 2
+            if remaining <= len(header_line) + 20:
+                omitted_files += 1
+                continue
+
+            lines = [header_line]
+            cur_len = len(header_line)
+            for included, s in enumerate(syms):
                 indent = "    " if s.kind == "method" else "  "
-                lines.append(f"{indent}{s.signature} [L{s.start_line}-L{s.end_line}]")
+                entry = f"{indent}{s.signature} [L{s.start_line}-L{s.end_line}]"
+                if cur_len + 1 + len(entry) > remaining - 36 and included > 0:
+                    left = len(syms) - included
+                    lines.append(f"  ... ({left} more symbols)")
+                    break
+                lines.append(entry)
+                cur_len += 1 + len(entry)
+
             block = "\n".join(lines)
             if used + len(block) + 2 > max_chars:
-                omitted += 1
+                omitted_files += 1
                 continue
             blocks.append(block)
             used += len(block) + 2
 
         header = "=== Repo Map (AST 符号骨架，按引用热度排序) ==="
-        footer = f"\n[已省略 {omitted} 个低优先级文件，可用 list_dir / search_symbol 查看]" if omitted else ""
+        footer = f"\n[已省略 {omitted_files} 个低优先级文件，可用 list_dir / search_symbol 查看]" if omitted_files else ""
         return header + "\n" + "\n\n".join(blocks) + footer
 
 

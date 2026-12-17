@@ -89,8 +89,8 @@ class RunTestsTool(Tool):
                 raise ToolError(f"测试路径不存在: {params.target}")
             parts.append(f'"{ctx.relpath(p)}"')
         if params.keyword:
-            if any(ch in params.keyword for ch in (";", "&", "|", "`", "$", "\n")):
-                raise ToolBlocked("keyword 中包含非法 Shell 元字符。")
+            if not re.fullmatch(r"[A-Za-z0-9_.\-\s()]+", params.keyword):
+                raise ToolBlocked("keyword 仅允许字母、数字、下划线、点、短横线、空格与括号（如 'test_foo and not slow'）。")
             parts.extend(["-k", f'"{params.keyword}"'])
 
         cmd = " ".join(parts)

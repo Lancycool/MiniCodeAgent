@@ -60,6 +60,8 @@ class ToolContext:
     code_index: Any = None  # 可选的 CodeIndex 实例，供 AST 工具复用与增量刷新
     # 例如 Fix 模式下设为 ("tests/*", "test_*.py")，防止模型通过改测试来作弊（reward hacking）
     protected_globs: tuple[str, ...] = ()
+    # 记录最近一次编辑工具生成的 checkpoint SHA，供 AgentLoop 直接复用而无需重复提交
+    last_checkpoint_sha: str = ""
 
     def __post_init__(self) -> None:
         self.workspace = Path(self.workspace).resolve()

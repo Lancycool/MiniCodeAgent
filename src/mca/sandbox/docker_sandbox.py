@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import shlex
 import shutil
 import tempfile
@@ -78,31 +79,35 @@ class DockerSandbox:
         t0 = time.perf_counter()
         self._tmpdir = tempfile.TemporaryDirectory(prefix="mca_docker_ws_")
         self.workspace = Path(self._tmpdir.name).resolve()
-        copy_repo_isolated(repo_path, self.workspace)
+        try:
+            copy_repo_isolated(repo_path, self.workspace)
 
-        self._client = await asyncio.to_thread(docker.from_env)
-        kwargs = build_container_kwargs(self.workspace, self.config)
-        self._container = await asyncio.to_thread(self._client.containers.run, **kwargs)
+            self._client = await asyncio.to_thread(docker.from_env)
+            kwargs = build_container_kwargs(self.workspace, self.config)
+            self._container = await asyncio.to_thread(self._client.containers.run, **kwargs)
 
-        # 容器内初始化 git 基线（HOME=/tmp 使 --global 写 /tmp/.gitconfig，绕开只读根文件系统）
-        init_res = await self.exec(
-            "git config --global --add safe.directory /workspace && "
-            "git init -q && "
-            "git config user.email agent@minicode.local && "
-            "git config user.name MiniCodeAgent && "
-            "git add -A && "
-            "git commit -q --allow-empty -m baseline"
-        )
-        if not init_res.ok:
-            raise RuntimeError(f"DockerSandbox git init failed: {init_res.combined_output()}")
-        # 写入 .git/info/exclude，保持 diff 干净
-        (self.workspace / ".git" / "info" / "exclude").write_text(GIT_EXCLUDE_RULES, encoding="utf-8")
+            # 容器内初始化 git 基线（HOME=/tmp 使 --global 写 /tmp/.gitconfig，绕开只读根文件系统）
+            init_res = await self.exec(
+                "git config --global --add safe.directory /workspace && "
+                "git init -q && "
+                "git config user.email agent@minicode.local && "
+                "git config user.name MiniCodeAgent && "
+                "git add -A && "
+                "git commit -q --allow-empty -m baseline"
+            )
+            if not init_res.ok:
+                raise RuntimeError(f"DockerSandbox git init failed: {init_res.combined_output()}")
+            # 写入 .git/info/exclude，保持 diff 干净
+            (self.workspace / ".git" / "info" / "exclude").write_text(GIT_EXCLUDE_RULES, encoding="utf-8")
 
-        res = await self.exec("git rev-parse HEAD")
-        if not res.ok or not res.stdout.strip():
-            raise RuntimeError(f"DockerSandbox failed to read baseline SHA: {res.combined_output()}")
-        self.baseline_sha = res.stdout.strip()
-        self.startup_ms = (time.perf_counter() - t0) * 1000
+            res = await self.exec("git rev-parse HEAD")
+            if not res.ok or not res.stdout.strip():
+                raise RuntimeError(f"DockerSandbox failed to read baseline SHA: {res.combined_output()}")
+            self.baseline_sha = res.stdout.strip()
+            self.startup_ms = (time.perf_counter() - t0) * 1000
+        except Exception:
+            await self.stop()
+            raise
 
     async def exec(self, command: str, *, timeout_s: float | None = None) -> ExecResult:
         if self._container is None:
@@ -148,18 +153,19 @@ class DockerSandbox:
         res = await self.exec(f"git diff --cached {shlex.quote(self.baseline_sha)}")
         return res.stdout
 
+    async def changed_files(self) -> list[str]:
+        await self.exec("git add -A")
+        res = await self.exec(f"git diff --cached --name-only {shlex.quote(self.baseline_sha)}")
+        return [line.strip().replace("\\", "/") for line in res.stdout.splitlines() if line.strip()]
+
     async def stop(self) -> None:
         if self._container is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._container.remove, force=True)
-            except Exception:
-                pass
             self._container = None
         if self._client is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._client.close)
-            except Exception:
-                pass
             self._client = None
         if self._tmpdir is not None:
             try:

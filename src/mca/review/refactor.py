@@ -8,7 +8,7 @@ from pathlib import Path
 
 from radon.complexity import cc_visit
 
-from mca.agent import AgentLoop, Budget, LoopGuard, RunResult
+from mca.agent import AgentLoop, Budget, LoopGuard, PytestVerifier, RunResult, VerifyResult
 from mca.llm.client import LLMClient
 from mca.observability import Tracer
 from mca.review.detectors import max_nesting_depth
@@ -77,6 +77,53 @@ def measure_function(file_path: Path, symbol_name: str) -> FunctionMetrics | Non
     )
 
 
+class RefactorVerifier:
+    """安全重构确定性裁判：要求 pytest 全绿 **且** 目标函数复杂度/体量确有改善（防止“只改注释假重构”）。"""
+
+    def __init__(
+        self,
+        rel_file: str,
+        symbol_name: str,
+        before: FunctionMetrics | None,
+        *,
+        pytest_verifier: PytestVerifier | None = None,
+    ) -> None:
+        self.rel_file = rel_file
+        self.symbol_name = symbol_name
+        self.before = before
+        self.pytest_verifier = pytest_verifier or PytestVerifier()
+
+    async def verify(self, sandbox: Sandbox) -> VerifyResult:
+        test_res = await self.pytest_verifier.verify(sandbox)
+        if not test_res.passed:
+            return test_res
+
+        diff = await sandbox.diff()
+        if not diff.strip():
+            return VerifyResult(False, "当前工作区没有任何代码改动，请完成重构后再提交。")
+
+        if self.before is None:
+            return VerifyResult(True, test_res.message)
+
+        after = measure_function(sandbox.workspace / self.rel_file, self.symbol_name)
+        if after is None:
+            return VerifyResult(
+                False,
+                f"重构后在 `{self.rel_file}` 中找不到原函数 `{self.symbol_name}`，不得删除或重命名公开符号。",
+            )
+
+        improved = after.cc < self.before.cc or after.lines < self.before.lines or after.nesting < self.before.nesting
+        worsened = after.cc > self.before.cc or after.nesting > self.before.nesting
+        if not improved or worsened:
+            return VerifyResult(
+                False,
+                f"测试虽已通过，但 `{self.symbol_name}` 复杂度未明显改善或出现恶化："
+                f"CC {self.before.cc}→{after.cc}, 行数 {self.before.lines}→{after.lines}, "
+                f"嵌套 {self.before.nesting}→{after.nesting}。请进一步拆分辅助函数或扁平化分支后再提交。",
+            )
+        return VerifyResult(True, test_res.message)
+
+
 async def safe_refactor_hotspot(
     hotspot: Hotspot,
     *,
@@ -95,13 +142,14 @@ async def safe_refactor_hotspot(
         f"请重构 `{hotspot.file}` 中的 `{hotspot.symbol}` (L{hotspot.start_line}-L{hotspot.end_line})。\n\n"
         f"静态扫描发现的问题：\n{findings_text}\n\n"
         f"建议重构方向：{suggestion}\n\n"
-        f"要求：保持所有对外接口与行为 100% 不变，确保测试全绿后调用 submit。"
+        f"要求：保持所有对外接口与行为 100% 不变，确保测试全绿且复杂度确有下降后调用 submit。"
     )
 
     loop = AgentLoop(
         llm=llm,
         registry=ToolRegistry(fix_tools(include_ast=True)),
         sandbox=sandbox,
+        verifier=RefactorVerifier(hotspot.file, hotspot.symbol, before),
         budget=budget or Budget(max_steps=15, max_tokens=120_000),
         loop_guard=LoopGuard(enabled=True),
         tracer=tracer,

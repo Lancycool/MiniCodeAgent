@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS runs (
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens     INTEGER NOT NULL DEFAULT 0,
+    cost_usd          REAL NOT NULL DEFAULT 0.0,
     wall_time_ms      REAL NOT NULL DEFAULT 0.0,
     recover_count     INTEGER NOT NULL DEFAULT 0,
     final_patch       TEXT,
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS llm_calls (
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens     INTEGER NOT NULL DEFAULT 0,
+    cost_usd          REAL NOT NULL DEFAULT 0.0,
     latency_ms        REAL NOT NULL DEFAULT 0.0,
     attempts          INTEGER NOT NULL DEFAULT 1,
     finish_reason     TEXT,
@@ -82,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_calls_step_id ON tool_calls(step_id);
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 class TraceStore:
@@ -93,6 +95,15 @@ class TraceStore:
         self._conn = sqlite3.connect(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA_SQL)
+        self._ensure_migrations()
+
+    def _ensure_migrations(self) -> None:
+        """向后兼容旧版 traces.db：自动补齐新增列。"""
+        for table in ("runs", "llm_calls"):
+            cols = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "cost_usd" not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0.0")
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -119,19 +130,20 @@ class TraceStore:
         wall_time_ms: float,
         recover_count: int,
         final_patch: str,
+        cost_usd: float = 0.0,
     ) -> None:
         self._conn.execute(
             """
             UPDATE runs
                SET status = ?, exit_reason = ?, total_steps = ?,
                    prompt_tokens = ?, completion_tokens = ?, cached_tokens = ?,
-                   wall_time_ms = ?, recover_count = ?, final_patch = ?, finished_at = ?
+                   cost_usd = ?, wall_time_ms = ?, recover_count = ?, final_patch = ?, finished_at = ?
              WHERE id = ?
             """,
             (
                 status, exit_reason, total_steps,
                 prompt_tokens, completion_tokens, cached_tokens,
-                wall_time_ms, recover_count, final_patch, _now_iso(), run_id,
+                cost_usd, wall_time_ms, recover_count, final_patch, _now_iso(), run_id,
             ),
         )
         self._conn.commit()
@@ -194,6 +206,7 @@ class TraceStore:
         cached_tokens: int,
         latency_ms: float,
         attempts: int,
+        cost_usd: float = 0.0,
         finish_reason: str | None = None,
         error: str | None = None,
         request_obj: Any = None,
@@ -203,12 +216,12 @@ class TraceStore:
             """
             INSERT INTO llm_calls (
                 step_id, model, prompt_tokens, completion_tokens, cached_tokens,
-                latency_ms, attempts, finish_reason, error, request_json, response_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cost_usd, latency_ms, attempts, finish_reason, error, request_json, response_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 step_id, model, prompt_tokens, completion_tokens, cached_tokens,
-                latency_ms, attempts, finish_reason, error,
+                cost_usd, latency_ms, attempts, finish_reason, error,
                 json.dumps(request_obj, ensure_ascii=False) if request_obj is not None else None,
                 json.dumps(response_obj, ensure_ascii=False) if response_obj is not None else None,
             ),

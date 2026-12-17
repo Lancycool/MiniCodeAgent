@@ -145,21 +145,42 @@ class PythonASTParser:
         *,
         out: list[Reference],
     ) -> None:
-        """收集函数/方法调用点（call 节点）与 import 引用。"""
+        """收集函数/方法调用点（call 节点）、import 引用与类继承引用。"""
         stack = [node]
         seen: set[tuple[str, int]] = set()
+
+        def _add_ref(ref_name: str, line_no: int) -> None:
+            if not ref_name or ref_name in _IGNORED_REF_NAMES:
+                return
+            key = (ref_name, line_no)
+            if key in seen:
+                return
+            seen.add(key)
+            snippet = lines[line_no - 1].strip()[:140] if 1 <= line_no <= len(lines) else ""
+            out.append(Reference(name=ref_name, file=rel_file, line=line_no, snippet=snippet))
+
         while stack:
             cur = stack.pop()
             if cur.type == "call":
                 fn = cur.child_by_field_name("function")
-                ref_name = _extract_call_name(fn, src) if fn is not None else ""
-                if ref_name and ref_name not in _IGNORED_REF_NAMES:
-                    line_no = cur.start_point.row + 1
-                    key = (ref_name, line_no)
-                    if key not in seen:
-                        seen.add(key)
-                        snippet = lines[line_no - 1].strip()[:140] if line_no <= len(lines) else ""
-                        out.append(Reference(name=ref_name, file=rel_file, line=line_no, snippet=snippet))
+                if fn is not None:
+                    _add_ref(_extract_call_name(fn, src), cur.start_point.row + 1)
+            elif cur.type == "import_from_statement":
+                line_no = cur.start_point.row + 1
+                for name_node in cur.children_by_field_name("name"):
+                    if name_node.type == "dotted_name":
+                        parts = _node_text(name_node, src).split(".")
+                        _add_ref(parts[-1], line_no)
+                    elif name_node.type == "aliased_import":
+                        orig = name_node.child_by_field_name("name")
+                        if orig is not None:
+                            _add_ref(_node_text(orig, src).split(".")[-1], line_no)
+            elif cur.type == "class_definition":
+                sup = cur.child_by_field_name("superclasses")
+                if sup is not None:
+                    line_no = sup.start_point.row + 1
+                    for arg in sup.named_children:
+                        _add_ref(_extract_call_name(arg, src), line_no)
             stack.extend(reversed(cur.children))
 
 

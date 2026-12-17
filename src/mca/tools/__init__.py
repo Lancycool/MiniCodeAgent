@@ -1,6 +1,6 @@
 from mca.tools.base import Tool, ToolBlocked, ToolContext, ToolError, ToolParams, ToolResult, ToolStatus
 from mca.tools.code_search import FindReferencesTool, SearchSymbolTool, ViewOutlineTool
-from mca.tools.edit_tools import EditFileTool
+from mca.tools.edit_tools import CreateFileTool, EditFileTool
 from mca.tools.exec_tools import RunCommandTool, RunTestsTool
 from mca.tools.fs_tools import ListDirTool, ReadFileTool, SearchCodeTool
 from mca.tools.registry import ToolRegistry
@@ -13,6 +13,7 @@ def default_tools() -> list[Tool]:
         ReadFileTool(),
         SearchCodeTool(),
         EditFileTool(),
+        CreateFileTool(),
         RunCommandTool(),
         RunTestsTool(),
     ]
@@ -32,25 +33,26 @@ def fix_tools(*, include_ast: bool = True) -> list[Tool]:
 
 
 __all__ = [
+    "CreateFileTool",
+    "EditFileTool",
+    "FindReferencesTool",
+    "ListDirTool",
+    "ReadFileTool",
+    "RunCommandTool",
+    "RunTestsTool",
+    "SearchCodeTool",
+    "SearchSymbolTool",
+    "SubmitTool",
     "Tool",
     "ToolBlocked",
     "ToolContext",
     "ToolError",
     "ToolParams",
+    "ToolRegistry",
     "ToolResult",
     "ToolStatus",
-    "ToolRegistry",
-    "ListDirTool",
-    "ReadFileTool",
-    "SearchCodeTool",
     "ViewOutlineTool",
-    "SearchSymbolTool",
-    "FindReferencesTool",
-    "EditFileTool",
-    "RunCommandTool",
-    "RunTestsTool",
-    "SubmitTool",
-    "default_tools",
     "ast_tools",
+    "default_tools",
     "fix_tools",
 ]

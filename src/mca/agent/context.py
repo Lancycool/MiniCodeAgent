@@ -18,7 +18,7 @@ import json
 from dataclasses import dataclass
 
 from mca.llm.client import LLMClient
-from mca.llm.types import Message
+from mca.llm.types import LLMResponse, Message
 
 SUMMARY_PROMPT = """请将下面的历史调试对话浓缩为一份简洁的“工作记忆摘要”（不超过 300 字），必须包含：
 1. 已确认的根因或关键事实（带文件路径/行号）
@@ -62,6 +62,19 @@ class ContextManager:
         self.config = config or ContextConfig()
         self._cached_summary: str = ""
         self._summarized_until_idx: int = 0  # 已摘要到的原始消息下标（不含）
+        self._last_summary_resp: LLMResponse | None = None
+
+    def reset(self) -> None:
+        """重置跨 run 的摘要缓存状态，防止复用 AgentLoop 实例时产生上下文污染。"""
+        self._cached_summary = ""
+        self._summarized_until_idx = 0
+        self._last_summary_resp = None
+
+    def consume_summary_resp(self) -> LLMResponse | None:
+        """取出最近一次摘要调用的 LLMResponse（用于计入 Token/成本与 Trace），取出后清空。"""
+        resp = self._last_summary_resp
+        self._last_summary_resp = None
+        return resp
 
     async def build(
         self,
@@ -107,10 +120,13 @@ class ContextManager:
             abs_cut = prefix_end + recent_start_in_tail
             if abs_cut > self._summarized_until_idx:
                 older_slice = messages[max(prefix_end, self._summarized_until_idx) : abs_cut]
-                self._cached_summary = await self._summarize(llm, self._cached_summary, older_slice)
+                # Model Routing：若客户端支持 fast_client()（轻量模型），优先用于摘要降本
+                summary_llm = llm.fast_client() if hasattr(llm, "fast_client") else llm
+                self._cached_summary = await self._summarize(summary_llm, self._cached_summary, older_slice)
                 self._summarized_until_idx = abs_cut
             if self._cached_summary:
-                summary_msg = Message.user(
+                # 使用 system 角色承接工作记忆，避免紧跟在 prefix (system+user) 后形成连续两条 user 消息
+                summary_msg = Message.system(
                     f"[工作记忆摘要（前序多轮调试已压缩）]\n{self._cached_summary}"
                 )
                 view = prefix + [summary_msg] + messages[self._summarized_until_idx :]
@@ -137,6 +153,7 @@ class ContextManager:
                 [Message.system(SUMMARY_PROMPT), Message.user("\n".join(lines)[:8000])],
                 tools=None,
             )
+            self._last_summary_resp = resp
             return (resp.message.content or prev_summary).strip()
         except Exception:
             return prev_summary

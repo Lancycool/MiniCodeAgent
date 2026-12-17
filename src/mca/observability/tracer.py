@@ -101,6 +101,7 @@ class Tracer:
                         prompt_tokens=resp.usage.prompt_tokens,
                         completion_tokens=resp.usage.completion_tokens,
                         cached_tokens=resp.usage.cached_tokens,
+                        cost_usd=resp.usage.cost_usd,
                         latency_ms=resp.latency_ms,
                         attempts=resp.attempts,
                         finish_reason=resp.finish_reason,

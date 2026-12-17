@@ -12,9 +12,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
-from typing import Protocol
+from collections.abc import Callable
+from typing import Any, Protocol
 
 from mca.agent.context import ContextConfig, ContextManager
 from mca.agent.guards import (
@@ -88,6 +90,7 @@ class AgentLoop:
         tracer: Tracer | None = None,
         system_prompt: str = DEFAULT_FIX_SYSTEM_PROMPT,
         protected_globs: tuple[str, ...] = ("test_*.py", "tests/*"),
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
@@ -101,8 +104,16 @@ class AgentLoop:
         self.tracer = tracer or Tracer()
         self.system_prompt = system_prompt
         self.protected_globs = protected_globs
+        self.on_event = on_event
+
+    def _emit(self, event: str, **payload: Any) -> None:
+        if self.on_event is None:
+            return
+        with contextlib.suppress(Exception):
+            self.on_event({"event": event, **payload})
 
     async def run(self, issue: str, *, task_id: str = "ad_hoc", mode: str = "fix") -> RunResult:
+        self.context_manager.reset()
         state = AgentState(task_id=task_id, mode=mode)
         code_index = CodeIndex(self.sandbox.workspace)
         code_index.build()
@@ -124,6 +135,7 @@ class AgentLoop:
             user_prompt = f"{issue}\n\n{repo_map}"
         state.messages = [Message.system(self.system_prompt), Message.user(user_prompt)]
         self.tracer.start_run(state.run_id, task_id, mode)
+        self._emit("run_start", run_id=state.run_id, task_id=task_id, mode=mode)
         state.phase = Phase.RUNNING
 
         pending_stuck: StuckReason | None = None
@@ -136,7 +148,7 @@ class AgentLoop:
                 await self._step_recovering(state, pending_stuck)
                 pending_stuck = None
             elif state.phase == Phase.VERIFYING:
-                await self._step_verifying(state)
+                await self._step_verifying(state, ctx)
 
         # ---- 收尾与落库 ----
         state.final_patch = await self.sandbox.diff()
@@ -150,9 +162,20 @@ class AgentLoop:
             prompt_tokens=state.prompt_tokens,
             completion_tokens=state.completion_tokens,
             cached_tokens=state.cached_tokens,
+            cost_usd=state.cost_usd,
             wall_time_ms=wall_ms,
             recover_count=state.recover_count,
             final_patch=state.final_patch,
+        )
+        self._emit(
+            "run_end",
+            run_id=state.run_id,
+            status=status,
+            exit_reason=state.exit_reason,
+            steps=state.step_no,
+            total_tokens=state.total_tokens,
+            cost_usd=state.cost_usd,
+            wall_time_ms=wall_ms,
         )
         return RunResult(
             run_id=state.run_id,
@@ -166,6 +189,7 @@ class AgentLoop:
             recover_count=state.recover_count,
             final_summary=state.final_summary,
             final_patch=state.final_patch,
+            cost_usd=state.cost_usd,
         )
 
     async def _step_running(self, state: AgentState, ctx: ToolContext) -> StuckReason | None:
@@ -182,8 +206,17 @@ class AgentLoop:
 
         # ② 构建压缩后的上下文视图并调用 LLM
         view_messages, compression = await self.context_manager.build(state.messages, llm=self.llm)
+        summary_resp = self.context_manager.consume_summary_resp()
+        if summary_resp is not None:
+            state.prompt_tokens += summary_resp.usage.prompt_tokens
+            state.completion_tokens += summary_resp.usage.completion_tokens
+            state.cached_tokens += summary_resp.usage.cached_tokens
+            state.cost_usd += summary_resp.usage.cost_usd
+            self.tracer.log_llm_call(step_id, messages=[], resp=summary_resp)
         if compression != "none":
             self.tracer.update_step(step_id, compression_applied=compression)
+
+        self._emit("step_start", step_no=state.step_no, phase=state.phase.value, compression=compression)
 
         try:
             resp = await self.llm.chat(view_messages, tools=self.registry.schemas())
@@ -197,13 +230,14 @@ class AgentLoop:
         state.prompt_tokens += resp.usage.prompt_tokens
         state.completion_tokens += resp.usage.completion_tokens
         state.cached_tokens += resp.usage.cached_tokens
+        state.cost_usd += resp.usage.cost_usd
         self.tracer.log_llm_call(step_id, messages=view_messages, resp=resp)
         self.tracer.update_step(step_id, context_tokens=resp.usage.prompt_tokens)
 
         msg = resp.message
         state.messages.append(msg)
 
-        # ③ 如果模型只说话不调工具：提醒它调用工具或 submit
+        # ③ 如果模型只说话不调工具：区分输出截断（finish_reason == "length"）与普通空谈
         if not msg.tool_calls:
             state.consecutive_no_tool += 1
             self.tracer.update_step(step_id, duration_ms=(time.perf_counter() - t0) * 1000)
@@ -212,19 +246,30 @@ class AgentLoop:
                 self.tracer.update_step(step_id, guard_event=reason.code)
                 state.phase = Phase.RECOVERING
                 return reason
-            state.messages.append(
-                Message.user("请调用工具继续调查或修改代码；如果你认为已经完成修复，请调用 submit 工具提交。")
-            )
+            if resp.finish_reason == "length":
+                self.tracer.update_step(step_id, guard_event="truncated_output")
+                state.messages.append(
+                    Message.user(
+                        "[系统提示] 你上一轮回复因超过 max_tokens 被截断，未能生成完整的工具调用。"
+                        "请精简思考过程、缩小单次编辑范围，直接调用工具继续操作。"
+                    )
+                )
+            else:
+                state.messages.append(
+                    Message.user("请调用工具继续调查或修改代码；如果你认为已经完成修复，请调用 submit 工具提交。")
+                )
             return None
 
         state.consecutive_no_tool = 0
 
         # ④ 执行本轮所有工具调用
+        ctx.last_checkpoint_sha = ""
         results = await self.registry.execute_many(msg.tool_calls, ctx)
         submitted = False
 
         for tc, res in zip(msg.tool_calls, results, strict=True):
             self.tracer.log_tool_call(step_id, tc.arguments, res)
+            self._emit("tool_call", step_no=state.step_no, tool=tc.name, status=res.status, latency_ms=res.latency_ms)
             state.messages.append(res.to_message())
 
             # 更新连续格式错误计数
@@ -245,12 +290,16 @@ class AgentLoop:
                 )
             )
 
-            # 记录 edit_file 创建的 checkpoint，并增量刷新 AST 索引
-            if tc.name == "edit_file" and res.ok:
-                sha = await self.sandbox.checkpoint(f"step {state.step_no}")
+            # 复用编辑/创建工具已生成的 checkpoint（消除双重 git commit 开销），并增量刷新 AST 索引
+            if tc.name in ("edit_file", "create_file") and res.ok:
+                sha = ctx.last_checkpoint_sha or await self.sandbox.checkpoint(f"step {state.step_no}")
                 state.checkpoints.append((state.step_no, sha))
                 if ctx.code_index is not None and sig:
                     ctx.code_index.refresh_file(sig)
+
+            # 测试全绿时记录最近绿灯检查点，供 RECOVERING 分级回滚优先使用
+            if tc.name == "run_tests" and res.ok and sig == "PASSED" and state.checkpoints:
+                state.last_green_sha = state.checkpoints[-1][1]
 
             if tc.name == "submit" and res.ok:
                 submitted = True
@@ -298,28 +347,60 @@ class AgentLoop:
             return
 
         state.recover_count += 1
-        # 回滚到基线（确保从干净状态重新出发）
-        rollback_sha = self.sandbox.baseline_sha
+        # 分级回滚：若存在最近一次测试全绿的检查点且当前已偏离该检查点，优先回滚到绿灯检查点；否则回到基线
+        current_sha = state.checkpoints[-1][1] if state.checkpoints else self.sandbox.baseline_sha
+        use_green = bool(state.last_green_sha and state.last_green_sha != current_sha)
+        rollback_sha = state.last_green_sha if use_green else self.sandbox.baseline_sha
         await self.sandbox.rollback(rollback_sha)
+        state.checkpoints.append((state.step_no, rollback_sha))
 
         # 清空易触发重复告警的近期计数，给模型一次重新出发的机会
         state.actions.clear()
         state.consecutive_no_tool = 0
         state.consecutive_arg_errors = 0
 
-        state.messages.append(Message.user(LoopGuard.build_recovery_prompt(reason, rollback_sha)))
+        state.messages.append(
+            Message.user(LoopGuard.build_recovery_prompt(reason, rollback_sha, is_green_checkpoint=use_green))
+        )
         self.tracer.update_step(
             step_id, guard_event=f"recovered:{reason.code}", duration_ms=(time.perf_counter() - t0) * 1000
         )
+        self._emit("recover", step_no=state.step_no, reason=reason.code, rollback_sha=rollback_sha[:7])
         state.phase = Phase.RUNNING
 
-    async def _step_verifying(self, state: AgentState) -> None:
+    async def _step_verifying(self, state: AgentState, ctx: ToolContext) -> None:
         t0 = time.perf_counter()
         step_id = self.tracer.start_step(state.run_id, state.step_no, Phase.VERIFYING.value)
+
+        # 确定性防作弊校验：检查是否通过 run_command 等绕过途径篡改了受保护文件（如测试文件）
+        if self.protected_globs:
+            changed = await self.sandbox.changed_files()
+            tampered = [f for f in changed if ctx.is_protected(f)]
+            if tampered:
+                state.verify_failures += 1
+                self.tracer.update_step(
+                    step_id,
+                    guard_event="protected_file_tampered",
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                )
+                if state.verify_failures > self.budget.max_verify_retries:
+                    state.phase = Phase.FAILED
+                    state.exit_reason = "protected_file_tampered"
+                    return
+                state.messages.append(
+                    Message.user(
+                        f"[安全策略拦截] 检测到受保护文件被修改: {', '.join(tampered)}。\n"
+                        f"禁止以任何方式修改测试或受保护文件，请还原这些文件并只修复业务代码后重新 submit。"
+                    )
+                )
+                state.phase = Phase.RUNNING
+                return
+
         v = await self.verifier.verify(self.sandbox)
 
         if v.passed:
             self.tracer.update_step(step_id, guard_event="verify_passed", duration_ms=(time.perf_counter() - t0) * 1000)
+            self._emit("verify", step_no=state.step_no, passed=True)
             state.phase = Phase.DONE
             state.exit_reason = "verified"
             return
@@ -328,6 +409,7 @@ class AgentLoop:
         self.tracer.update_step(
             step_id, guard_event=f"verify_failed_{state.verify_failures}", duration_ms=(time.perf_counter() - t0) * 1000
         )
+        self._emit("verify", step_no=state.step_no, passed=False, failures=state.verify_failures)
         if state.verify_failures > self.budget.max_verify_retries:
             state.phase = Phase.FAILED
             state.exit_reason = "verify_failed"
@@ -347,7 +429,7 @@ class AgentLoop:
 def _extract_action_signature(tool_name: str, args_json: str, output: str) -> str:
     if tool_name == "run_tests":
         return extract_test_failure_signature(output)
-    if tool_name == "edit_file":
+    if tool_name in ("edit_file", "create_file"):
         try:
             return str(json.loads(args_json).get("path", ""))
         except Exception:

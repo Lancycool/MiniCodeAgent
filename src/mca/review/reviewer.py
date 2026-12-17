@@ -33,6 +33,8 @@ async def judge_hotspots(
     max_concurrency: int = 3,
 ) -> None:
     """使用 asyncio.Semaphore 并发研判 Top-K 热点，并用确定性代码校验模型输出的 JSON 与行号证据。"""
+    # Model Routing：若配置了轻量模型，优先用于批量静态热点研判降本提速
+    judge_llm = llm.fast_client() if hasattr(llm, "fast_client") else llm
     sem = asyncio.Semaphore(max_concurrency)
 
     async def _judge_one(h: Hotspot) -> None:
@@ -56,7 +58,7 @@ async def judge_hotspots(
                 f"相关源码（第 {lo}-{hi} 行，共 {total_lines} 行）:\n```python\n{code_block}\n```"
             )
 
-            judgment = await _call_structured_judgment(llm, user_prompt)
+            judgment = await _call_structured_judgment(judge_llm, user_prompt)
             if judgment is not None:
                 # 确定性证据校验：过滤掉行号超出文件范围的幻觉 extra_issues
                 judgment.extra_issues = [

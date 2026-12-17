@@ -32,8 +32,15 @@ class LLMClient(Protocol):
 class OpenAICompatClient:
     """适用于任何 OpenAI 兼容接口（DeepSeek / Qwen / GLM / OpenAI ...）。"""
 
-    def __init__(self, settings: LLMSettings, policy: RetryPolicy | None = None) -> None:
+    def __init__(
+        self,
+        settings: LLMSettings,
+        policy: RetryPolicy | None = None,
+        *,
+        model_override: str | None = None,
+    ) -> None:
         self._settings = settings
+        self._model = model_override or settings.model
         self._policy = policy or RetryPolicy(
             max_attempts=settings.max_attempts,
             base_delay_s=settings.retry_base_delay_s,
@@ -48,6 +55,26 @@ class OpenAICompatClient:
             max_retries=0,
         )
 
+    def with_model(self, model_name: str) -> OpenAICompatClient:
+        """派生使用另一模型名的客户端（用于 Model Routing，如摘要/静态研判走轻量模型）。"""
+        return OpenAICompatClient(self._settings, policy=self._policy, model_override=model_name)
+
+    def fast_client(self) -> OpenAICompatClient:
+        """若配置了 fast_model 则返回轻量模型客户端，否则返回自身。"""
+        if self._settings.fast_model and self._settings.fast_model != self._model:
+            return self.with_model(self._settings.fast_model)
+        return self
+
+    async def aclose(self) -> None:
+        """释放底层 httpx 连接池。"""
+        await self._client.close()
+
+    async def __aenter__(self) -> OpenAICompatClient:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
+
     async def chat(
         self,
         messages: Sequence[Message],
@@ -58,7 +85,7 @@ class OpenAICompatClient:
     ) -> LLMResponse:
         s = self._settings
         payload: dict[str, Any] = {
-            "model": s.model,
+            "model": self._model,
             "messages": [m.to_openai(include_reasoning=s.send_reasoning_content) for m in messages],
             "temperature": s.temperature,
             "max_tokens": s.max_tokens,
@@ -77,7 +104,22 @@ class OpenAICompatClient:
             on_retry=self._log_retry,
         )
         latency_ms = (time.perf_counter() - start) * 1000
-        return self._parse(resp, latency_ms=latency_ms, attempts=attempts)
+        parsed = self._parse(resp, latency_ms=latency_ms, attempts=attempts)
+        parsed.usage.cost_usd = self._estimate_cost(parsed.usage)
+        return parsed
+
+    def _estimate_cost(self, usage: Usage) -> float:
+        s = self._settings
+        if not (s.input_price_per_1m or s.cached_input_price_per_1m or s.output_price_per_1m):
+            return 0.0
+        cached = min(usage.cached_tokens, usage.prompt_tokens)
+        uncached = max(0, usage.prompt_tokens - cached)
+        cached_rate = s.cached_input_price_per_1m or s.input_price_per_1m
+        return (
+            uncached * s.input_price_per_1m
+            + cached * cached_rate
+            + usage.completion_tokens * s.output_price_per_1m
+        ) / 1_000_000.0
 
     @staticmethod
     def _log_retry(attempt: int, exc: BaseException, delay: float) -> None:

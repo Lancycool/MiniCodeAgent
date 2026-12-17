@@ -73,6 +73,7 @@ class Usage:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0  # 命中服务端前缀缓存的 token，便宜很多，后面做成本统计要用
+    cost_usd: float = 0.0   # 根据定价模型核算的单次调用成本（美元）
 
     @property
     def total_tokens(self) -> int:

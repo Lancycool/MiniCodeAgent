@@ -51,12 +51,14 @@ class AgentState:
     phase: Phase = Phase.INIT
     messages: list[Message] = field(default_factory=list)
     checkpoints: list[tuple[int, str]] = field(default_factory=list)  # (step_no, git_sha)
+    last_green_sha: str = ""  # 最近一次 run_tests 全绿时的检查点 SHA，用于分级回滚
     actions: list[ActionRecord] = field(default_factory=list)
 
     step_no: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    cost_usd: float = 0.0
 
     recover_count: int = 0
     verify_failures: int = 0
@@ -90,6 +92,7 @@ class RunResult:
     recover_count: int
     final_summary: str
     final_patch: str
+    cost_usd: float = 0.0
 
     @property
     def ok(self) -> bool:

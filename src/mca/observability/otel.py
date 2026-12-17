@@ -19,7 +19,6 @@ import os
 import time
 from typing import Any
 
-from opentelemetry import trace
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import Span, TracerProvider
 from opentelemetry.sdk.trace.export import (
@@ -49,7 +48,8 @@ class OTelSink:
         self._provider.add_span_processor(processor)
         self._tracer = self._provider.get_tracer("mca.agent")
         self._run_spans: dict[str, Span] = {}
-        self._step_spans: dict[int, Span] = {}
+        # 记录 (run_id, Span)，确保并发运行下 finish_run 只关闭属于自己的未结束 step span
+        self._step_spans: dict[int, tuple[str, Span]] = {}
 
     def start_run(self, run_id: str, task_id: str, mode: str) -> None:
         span = self._tracer.start_span(
@@ -63,9 +63,11 @@ class OTelSink:
         self._run_spans[run_id] = span
 
     def finish_run(self, run_id: str, **kwargs: Any) -> None:
-        # 收尾未关闭的 step span（防御性清理）
-        for sid in list(self._step_spans):
-            self._step_spans.pop(sid).end()
+        # 仅收尾属于当前 run_id 的未关闭 step span，防止并发场景误杀其他 run 的 span
+        for sid, (owner_run_id, step_span) in list(self._step_spans.items()):
+            if owner_run_id == run_id:
+                self._step_spans.pop(sid, None)
+                step_span.end()
 
         span = self._run_spans.pop(run_id, None)
         if span is None:
@@ -77,6 +79,7 @@ class OTelSink:
         span.set_attribute("mca.total_steps", int(kwargs.get("total_steps", 0)))
         span.set_attribute("gen_ai.usage.input_tokens", int(kwargs.get("prompt_tokens", 0)))
         span.set_attribute("gen_ai.usage.output_tokens", int(kwargs.get("completion_tokens", 0)))
+        span.set_attribute("mca.cost_usd", float(kwargs.get("cost_usd", 0.0)))
         span.set_attribute("mca.recover_count", int(kwargs.get("recover_count", 0)))
         if status == "failed":
             span.set_status(Status(StatusCode.ERROR, exit_reason))
@@ -97,12 +100,13 @@ class OTelSink:
                 "mca.phase": phase,
             },
         )
-        self._step_spans[step_key] = span
+        self._step_spans[step_key] = (run_id, span)
 
     def update_step(self, step_key: int, **kwargs: Any) -> None:
-        span = self._step_spans.get(step_key)
-        if span is None:
+        entry = self._step_spans.get(step_key)
+        if entry is None:
             return
+        _, span = entry
         if kwargs.get("context_tokens") is not None:
             span.set_attribute("mca.context_tokens", int(kwargs["context_tokens"]))
         if kwargs.get("compression_applied") is not None:
@@ -115,7 +119,8 @@ class OTelSink:
             span.end()
 
     def log_llm_call(self, step_key: int, *, resp: LLMResponse | None = None, error: str | None = None) -> None:
-        parent = self._step_spans.get(step_key)
+        entry = self._step_spans.get(step_key)
+        parent = entry[1] if entry is not None else None
         ctx = set_span_in_context(parent) if parent is not None else None
         end_ns = time.time_ns()
         start_ns = end_ns - int((resp.latency_ms if resp else 0.0) * 1_000_000)
@@ -125,6 +130,7 @@ class OTelSink:
             span.set_attribute("gen_ai.usage.input_tokens", resp.usage.prompt_tokens)
             span.set_attribute("gen_ai.usage.output_tokens", resp.usage.completion_tokens)
             span.set_attribute("gen_ai.usage.cached_tokens", resp.usage.cached_tokens)
+            span.set_attribute("mca.llm.cost_usd", resp.usage.cost_usd)
             span.set_attribute("mca.llm.attempts", resp.attempts)
             if resp.finish_reason:
                 span.set_attribute("gen_ai.response.finish_reasons", resp.finish_reason)
@@ -134,7 +140,8 @@ class OTelSink:
         span.end(end_time=end_ns)
 
     def log_tool_call(self, step_key: int, result: ToolResult) -> None:
-        parent = self._step_spans.get(step_key)
+        entry = self._step_spans.get(step_key)
+        parent = entry[1] if entry is not None else None
         ctx = set_span_in_context(parent) if parent is not None else None
         end_ns = time.time_ns()
         start_ns = end_ns - int(result.latency_ms * 1_000_000)

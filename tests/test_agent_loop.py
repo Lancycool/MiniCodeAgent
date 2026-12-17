@@ -10,7 +10,7 @@ import pytest
 
 from mca.agent import AgentLoop, Budget, LoopGuard
 from mca.llm.types import LLMResponse, Message, ToolCall, Usage
-from mca.observability import TraceStore, Tracer
+from mca.observability import Tracer, TraceStore
 from mca.sandbox import LocalSandbox
 from mca.tools import ToolRegistry, fix_tools
 

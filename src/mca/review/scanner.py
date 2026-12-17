@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import shutil
@@ -160,10 +161,12 @@ def _scan_ruff(root: Path, *, include_tests: bool) -> list[Finding]:
         return []
 
     out: list[Finding] = []
+    symbol_spans_cache: dict[Path, list[tuple[int, int, str]]] = {}
     for item in items:
         filename = Path(item.get("filename", ""))
         try:
-            rel = filename.resolve().relative_to(root).as_posix()
+            resolved = filename.resolve()
+            rel = resolved.relative_to(root).as_posix()
         except ValueError:
             continue
         if not include_tests and (filename.name.startswith("test_") or "/tests/" in f"/{rel}"):
@@ -172,6 +175,9 @@ def _scan_ruff(root: Path, *, include_tests: bool) -> list[Finding]:
         line = int(loc.get("row", 1))
         code = item.get("code", "RUFF")
         msg = item.get("message", "")
+        if resolved not in symbol_spans_cache:
+            symbol_spans_cache[resolved] = _extract_symbol_line_spans(resolved)
+        symbol = _resolve_symbol_for_line(symbol_spans_cache[resolved], line)
         out.append(
             Finding(
                 rule_id=f"ruff:{code}",
@@ -179,12 +185,39 @@ def _scan_ruff(root: Path, *, include_tests: bool) -> list[Finding]:
                 file=rel,
                 start_line=line,
                 end_line=line,
-                symbol="<module>",
+                symbol=symbol,
                 severity="minor",
                 message=msg,
             )
         )
     return out
+
+
+def _extract_symbol_line_spans(path: Path) -> list[tuple[int, int, str]]:
+    """提取文件内类与函数的起止行号，用于把 ruff 告警精准归因到具体符号热点。"""
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+    except (SyntaxError, OSError):
+        return []
+    spans: list[tuple[int, int, str]] = []
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            spans.append((top.lineno, top.end_lineno or top.lineno, top.name))
+        elif isinstance(top, ast.ClassDef):
+            for m in top.body:
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    spans.append((m.lineno, m.end_lineno or m.lineno, f"{top.name}.{m.name}"))
+            spans.append((top.lineno, top.end_lineno or top.lineno, top.name))
+    # 优先匹配范围更小的符号（方法优先于所属类）
+    spans.sort(key=lambda s: (s[1] - s[0], s[0]))
+    return spans
+
+
+def _resolve_symbol_for_line(spans: list[tuple[int, int, str]], line: int) -> str:
+    for start, end, sym in spans:
+        if start <= line <= end:
+            return sym
+    return "<module>"
 
 
 def _git_file_churn(root: Path) -> dict[str, int]:

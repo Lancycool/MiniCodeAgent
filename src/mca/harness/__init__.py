@@ -8,9 +8,9 @@ from mca.harness.runner import (
     save_benchmark_results,
 )
 from mca.harness.swebench import (
+    TOP10_REPRESENTATIVE,
     SWEBenchEvalResult,
     SWEBenchInstance,
-    TOP10_REPRESENTATIVE,
     fetch_swebench_lite,
     fetch_top10_representative,
     run_swebench,
@@ -24,10 +24,12 @@ __all__ = [
     "PRESET_CONFIGS",
     "SWEBenchEvalResult",
     "SWEBenchInstance",
+    "TOP10_REPRESENTATIVE",
     "TaskEvalResult",
     "builtin_tasks",
     "evaluate_task",
     "fetch_swebench_lite",
+    "fetch_top10_representative",
     "render_ablation_markdown",
     "run_benchmark",
     "run_swebench",

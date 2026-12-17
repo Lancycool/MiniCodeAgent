@@ -14,7 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from mca.agent.state import ActionRecord, AgentState, Budget
+from mca.agent.state import AgentState, Budget
 
 
 @dataclass(frozen=True)
@@ -125,10 +125,11 @@ class LoopGuard:
         return None
 
     @staticmethod
-    def build_recovery_prompt(reason: StuckReason, rollback_sha: str) -> str:
+    def build_recovery_prompt(reason: StuckReason, rollback_sha: str, *, is_green_checkpoint: bool = False) -> str:
+        target_desc = "最近一次测试通过的安全检查点" if is_green_checkpoint else "初始基线检查点"
         return (
             f"[系统熔断通知 - LoopGuard 触发: {reason.code}]\n"
             f"原因: {reason.message}。\n"
-            f"系统已自动将工作区回滚到安全检查点 ({rollback_sha[:7]})。\n"
+            f"系统已自动将工作区回滚到{target_desc} ({rollback_sha[:7]})。\n"
             f"请暂停当前思路，先简要分析为什么之前的尝试没有奏效，然后提出一个**不同的假设与修改方案**再继续操作。"
         )

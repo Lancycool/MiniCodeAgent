@@ -13,7 +13,7 @@ from pathlib import Path
 from mca.agent import AgentLoop, Budget, ContextConfig, ContextManager, LoopGuard
 from mca.harness.tasks import BenchTask
 from mca.llm.client import LLMClient
-from mca.observability import TraceStore, Tracer
+from mca.observability import Tracer, TraceStore
 from mca.sandbox import DockerSandbox, LocalSandbox, Sandbox
 from mca.tools import ToolRegistry, fix_tools
 

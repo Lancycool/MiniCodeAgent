@@ -11,13 +11,15 @@ def format_run_replay(store: TraceStore, run_id: str) -> str:
         return f"未找到 run_id={run_id}"
 
     total_tok = trace["prompt_tokens"] + trace["completion_tokens"]
+    cost_usd = float(trace.get("cost_usd", 0.0) or 0.0)
+    cost_str = f" | cost=${cost_usd:.4f}" if cost_usd > 0 else ""
     lines = [
         f"=== Trace Replay: {trace['id']} ===",
         f"task={trace['task_id']} | mode={trace['mode']} | status={trace['status']} "
         f"| exit_reason={trace['exit_reason']}",
         f"steps={trace['total_steps']} | tokens={total_tok} "
-        f"(prompt={trace['prompt_tokens']}, comp={trace['completion_tokens']}, cached={trace['cached_tokens']}) "
-        f"| recovers={trace['recover_count']} | wall={trace['wall_time_ms']:.0f}ms",
+        f"(prompt={trace['prompt_tokens']}, comp={trace['completion_tokens']}, cached={trace['cached_tokens']})"
+        f"{cost_str} | recovers={trace['recover_count']} | wall={trace['wall_time_ms']:.0f}ms",
     ]
     for s in trace["steps"]:
         guard = f" | GUARD={s['guard_event']}" if s["guard_event"] else ""
